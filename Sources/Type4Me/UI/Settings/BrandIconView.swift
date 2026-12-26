@@ -81,6 +81,7 @@ struct BrandIconView: View {
             switch provider {
             case .apple:       return "apple"
             case .sherpa:      return "sherpa"
+            case .bibi:        return "bibi"
             case .volcano:     return "volcano"
             case .soniox:      return "soniox"
             case .deepgram:    return "deepgram"
@@ -127,7 +128,7 @@ struct BrandIconView: View {
     /// Monochromatic dark icons that need color inversion in dark mode (aligned with OpenRouter's dark:invert).
     private var shouldInvertInDarkMode: Bool {
         switch iconName {
-        case "openai", "deepgram", "elevenlabs", "apple", "grok", "ollama", "groq":
+        case "openai", "deepgram", "elevenlabs", "apple", "grok", "ollama", "groq", "bibi":
             return true
         default:
             return false

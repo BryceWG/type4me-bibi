@@ -80,7 +80,7 @@ enum ModelSettingsHelpers {
 
     // MARK: - ASR Groups & Checks
 
-    static let recommendedASRProviders: [ASRProvider] = [.volcano, .mimo, .bailian, .soniox]
+    static let recommendedASRProviders: [ASRProvider] = [.bibi, .volcano, .mimo, .bailian, .soniox]
 
     #if HAS_SHERPA_ONNX
     static let localASRProviders: [ASRProvider] = ModelManager.isQwen3ASRBundled ? [.apple, .sherpa] : [.apple]
@@ -193,6 +193,7 @@ enum ModelSettingsHelpers {
         switch provider {
         case .apple:       return "apple.logo"
         case .sherpa:      return "cpu"
+        case .bibi:        return "iphone.radiowaves.left.and.right"
         case .volcano:     return "flame.fill"
         case .soniox:      return "waveform.path.badge.plus"
         case .deepgram:    return "waveform.badge.waveform"

@@ -125,6 +125,26 @@ enum ASRProviderRegistry {
                 createClient: { AppleASRClient() },
                 capabilities: .streaming(audioInput: .pcmBuffer)
             ),
+            .bibi: ProviderEntry(
+                configType: BiBiASRConfig.self,
+                createClient: { BiBiASRClient() },
+                capabilities: .streaming(),
+                validateCredentials: { config, options in
+                    guard let bibiConfig = config as? BiBiASRConfig else {
+                        throw BiBiASRError.invalidConfig
+                    }
+                    try await BiBiASRProtocol.validateHealth(config: bibiConfig, options: options)
+                },
+                batch: BatchVariant(
+                    createClient: { BufferedBatchASRClient(transcriber: BiBiBatchTranscriber()) },
+                    validateCredentials: { config, options in
+                        guard let bibiConfig = config as? BiBiASRConfig else {
+                            throw BiBiASRError.invalidConfig
+                        }
+                        try await BiBiASRProtocol.validateHealth(config: bibiConfig, options: options)
+                    }
+                )
+            ),
             .volcano: ProviderEntry(
                 configType: VolcanoASRConfig.self,
                 createClient: { VolcASRClient() },

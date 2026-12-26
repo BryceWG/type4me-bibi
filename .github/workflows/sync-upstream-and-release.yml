@@ -1,0 +1,392 @@
+name: Sync Upstream & Release
+
+on:
+  schedule:
+    # 每天 UTC 02:00（北京时间 10:00）自动检查上游正式版
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: '强制构建并发布当前 main 分支（即使上游无新正式版）'
+        type: boolean
+        default: false
+      release_tag:
+        description: '自定义发布 Tag（仅 force_build 为 true 时生效，留空自动生成）'
+        type: string
+        default: ''
+      arch:
+        description: '构建架构'
+        type: choice
+        default: 'universal'
+        options:
+          - universal
+          - arm64
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-and-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: joewongjc/type4me
+  FORK_BRANCH: main
+  APP_NAME: Type4Me BiBi
+  APP_BUNDLE_ID: com.brycewg.type4me.bibi
+  URL_SCHEME: type4me-bibi
+
+jobs:
+  sync:
+    name: Check & Merge Upstream Release
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.sync.outputs.should_build }}
+      release_tag: ${{ steps.sync.outputs.release_tag }}
+      app_version: ${{ steps.sync.outputs.app_version }}
+      upstream_tag: ${{ steps.sync.outputs.upstream_tag }}
+      upstream_url: ${{ steps.sync.outputs.upstream_url }}
+      merged_sha: ${{ steps.sync.outputs.merged_sha }}
+      is_upstream_sync: ${{ steps.sync.outputs.is_upstream_sync }}
+
+    steps:
+      - name: Checkout fork repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FORK_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check upstream latest release and merge if needed
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_BUILD: ${{ inputs.force_build || 'false' }}
+          CUSTOM_TAG: ${{ inputs.release_tag || '' }}
+        run: |
+          set -euo pipefail
+
+          # 1. 获取上游最新正式版（GitHub /releases/latest 自动过滤 draft 和 prerelease）
+          UPSTREAM_JSON="$(gh api "repos/${UPSTREAM_REPO}/releases/latest")"
+          UPSTREAM_TAG="$(jq -r '.tag_name // empty' <<< "$UPSTREAM_JSON")"
+          UPSTREAM_URL="$(jq -r '.html_url // empty' <<< "$UPSTREAM_JSON")"
+
+          if [ -z "$UPSTREAM_TAG" ]; then
+            echo "ERROR: Failed to resolve latest upstream release tag from ${UPSTREAM_REPO}"
+            exit 1
+          fi
+
+          echo "Upstream latest official release: ${UPSTREAM_TAG} (${UPSTREAM_URL})"
+          TARGET_TAG="${UPSTREAM_TAG}-bibi"
+
+          # 2. 检查当前 fork 是否已经发布过该上游版本对应的 Release 或 Tag
+          ALREADY_RELEASED=false
+          if gh release view "$TARGET_TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            ALREADY_RELEASED=true
+          elif git rev-parse -q --verify "refs/tags/${TARGET_TAG}" >/dev/null 2>&1; then
+            ALREADY_RELEASED=true
+          fi
+
+          if [ "$ALREADY_RELEASED" = "true" ] && [ "$FORCE_BUILD" != "true" ]; then
+            echo "Already synced and released ${TARGET_TAG}. Nothing to do."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 3. 如果有新上游正式版，先拉取并合并上游 Tag 到 fork 分支
+          IS_UPSTREAM_SYNC=false
+          if [ "$ALREADY_RELEASED" = "false" ]; then
+            IS_UPSTREAM_SYNC=true
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+            git fetch upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/upstream-${UPSTREAM_TAG}" --no-tags
+
+            if ! git merge --no-edit -m "chore: merge upstream ${UPSTREAM_REPO} ${UPSTREAM_TAG}" "refs/tags/upstream-${UPSTREAM_TAG}"; then
+              CONFLICT_FILES="$(git diff --name-only --diff-filter=U || true)"
+              git merge --abort || true
+
+              ISSUE_TITLE="[Upstream Sync] Merge conflict with ${UPSTREAM_REPO} ${UPSTREAM_TAG}"
+              ISSUE_BODY=$(cat <<EOF
+          自动合并上游正式版 **[${UPSTREAM_TAG}](${UPSTREAM_URL})** 时发生冲突，已自动中止合并并停止本次构建。
+
+          ### 冲突文件
+          \`\`\`
+          ${CONFLICT_FILES:-"(无法获取冲突文件列表，请查看 Actions 日志)"}
+          \`\`\`
+
+          ### 本地手动解决步骤
+          \`\`\`bash
+          git fetch https://github.com/${UPSTREAM_REPO}.git tag ${UPSTREAM_TAG}
+          git merge ${UPSTREAM_TAG}
+          # 解决冲突并验证构建后推送：
+          git push origin ${FORK_BRANCH}
+          \`\`\`
+
+          推送完成后，可在 Actions 页面手动触发 **Sync Upstream & Release**（勾选 \`force_build\`）完成发布。
+
+          - Workflow Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+              )
+
+              EXISTING_ISSUE="$(gh issue list \
+                --repo "${GITHUB_REPOSITORY}" \
+                --state open \
+                --search "${ISSUE_TITLE} in:title" \
+                --json number \
+                --jq '.[0].number // empty')"
+
+              if [ -n "$EXISTING_ISSUE" ]; then
+                gh issue comment "$EXISTING_ISSUE" --repo "${GITHUB_REPOSITORY}" --body "$ISSUE_BODY"
+              else
+                gh issue create --repo "${GITHUB_REPOSITORY}" --title "$ISSUE_TITLE" --body "$ISSUE_BODY"
+              fi
+
+              echo "::error::Merge conflict with upstream ${UPSTREAM_TAG}. Opened/updated issue for manual resolution."
+              exit 1
+            fi
+
+            git push origin "HEAD:${FORK_BRANCH}"
+            RELEASE_TAG="$TARGET_TAG"
+            APP_VERSION="${UPSTREAM_TAG#v}"
+          else
+            # 手动 force_build：不合并上游，基于当前 main 发布一个新版本
+            if [ -n "$CUSTOM_TAG" ]; then
+              RELEASE_TAG="$CUSTOM_TAG"
+            else
+              RELEASE_TAG="${UPSTREAM_TAG}-bibi.${GITHUB_RUN_NUMBER}"
+            fi
+            APP_VERSION="${UPSTREAM_TAG#v}"
+          fi
+
+          MERGED_SHA="$(git rev-parse HEAD)"
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "upstream_url=${UPSTREAM_URL}" >> "$GITHUB_OUTPUT"
+          echo "merged_sha=${MERGED_SHA}" >> "$GITHUB_OUTPUT"
+          echo "is_upstream_sync=${IS_UPSTREAM_SYNC}" >> "$GITHUB_OUTPUT"
+
+  build-and-release:
+    name: Build Pure Cloud DMG & Publish Release
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout merged branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.merged_sha }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Select latest available Xcode toolchain
+        run: |
+          set -euo pipefail
+          LATEST_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$LATEST_XCODE" ]; then
+            echo "Selecting ${LATEST_XCODE}"
+            sudo xcode-select -s "${LATEST_XCODE}/Contents/Developer"
+          fi
+          swift --version
+          xcodebuild -version
+
+      - name: Prepare pure cloud variant
+        run: |
+          set -euo pipefail
+          # 隐藏可选本地模型 / 订阅 / CppJieba 标记，确保编译纯云端版本
+          if [ -f "Frameworks/sherpa-onnx.xcframework/Info.plist" ]; then
+            mv "Frameworks/sherpa-onnx.xcframework/Info.plist" "Frameworks/sherpa-onnx.xcframework/Info.plist.hidden"
+          fi
+          if [ -f "Sources/Type4Me/CloudSubscription/marker" ]; then
+            mv "Sources/Type4Me/CloudSubscription/marker" "Sources/Type4Me/CloudSubscription/marker.hidden"
+          fi
+          if [ -f "Sources/CppJiebaBridge/marker" ]; then
+            mv "Sources/CppJiebaBridge/marker" "Sources/CppJiebaBridge/marker.hidden"
+          fi
+
+      - name: Run BiBi ASR unit tests
+        run: swift test --filter BiBiASRTests
+
+      - name: Build release binary and package DMG
+        id: package
+        env:
+          ARCH: ${{ inputs.arch || 'universal' }}
+          APP_VERSION: ${{ needs.sync.outputs.app_version }}
+          RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          PROJECT_DIR="$PWD"
+          SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+          LINK_SDK_FLAGS=(
+            -Xswiftc -Xclang-linker -Xswiftc -isysroot
+            -Xswiftc -Xclang-linker -Xswiftc "$SDK_PATH"
+          )
+
+          if [ "$ARCH" = "arm64" ]; then
+            swift build -c release --arch arm64 "${LINK_SDK_FLAGS[@]}"
+            BINARY="$(find "$PROJECT_DIR/.build" -path '*/release/Type4Me' -type f | head -n 1)"
+          else
+            swift build -c release --arch arm64 --arch x86_64 "${LINK_SDK_FLAGS[@]}"
+            BINARY="$PROJECT_DIR/.build/apple/Products/Release/Type4Me"
+            if [ ! -f "$BINARY" ]; then
+              BINARY="$(find "$PROJECT_DIR/.build" -path '*/release/Type4Me' -type f -not -path '*/x86_64/*' -not -path '*/arm64/*' | head -n 1)"
+            fi
+          fi
+
+          if [ ! -f "$BINARY" ]; then
+            echo "ERROR: Built Type4Me binary not found"
+            exit 1
+          fi
+          echo "Built binary: $BINARY ($(lipo -archs "$BINARY"))"
+
+          OUT_DIR="$PROJECT_DIR/dist/ci-release"
+          APP_BUNDLE="${APP_NAME}.app"
+          APP_PATH="$OUT_DIR/$APP_BUNDLE"
+          STAGE="$OUT_DIR/dmg-stage"
+          DMG_FILENAME="Type4Me-BiBi-${RELEASE_TAG}-pure-${ARCH}.dmg"
+          DMG_PATH="$OUT_DIR/$DMG_FILENAME"
+          SHA_PATH="$OUT_DIR/SHA256SUMS.txt"
+
+          rm -rf "$OUT_DIR"
+          mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources/Assets" \
+                   "$APP_PATH/Contents/Resources/Sounds" "$APP_PATH/Contents/Resources/Icons"
+
+          cp "$BINARY" "$APP_PATH/Contents/MacOS/Type4Me"
+          cp "$PROJECT_DIR/Sources/Type4Me/Resources/AppIcon.icns" "$APP_PATH/Contents/Resources/AppIcon.icns" 2>/dev/null || true
+          cp "$PROJECT_DIR/Sources/Type4Me/Resources/Assets/"*.svg "$APP_PATH/Contents/Resources/Assets/" 2>/dev/null || true
+          cp "$PROJECT_DIR/Sources/Type4Me/Resources/Sounds/"*.wav "$APP_PATH/Contents/Resources/Sounds/" 2>/dev/null || true
+          cp "$PROJECT_DIR/Sources/Type4Me/Resources/Icons/"*.png "$APP_PATH/Contents/Resources/Icons/" 2>/dev/null || true
+          cp "$PROJECT_DIR/Sources/Type4Me/Resources/THIRD_PARTY_LICENSES.txt" "$APP_PATH/Contents/Resources/" 2>/dev/null || true
+
+          BINARY_DIR="$(dirname "$BINARY")"
+          find "$BINARY_DIR" -maxdepth 1 -name "*.bundle" -exec cp -R {} "$APP_PATH/Contents/Resources/" \; 2>/dev/null || true
+
+          for lproj_dir in "$PROJECT_DIR/Sources/Type4Me/Resources/"*.lproj; do
+            [ -d "$lproj_dir" ] || continue
+            lproj_name="$(basename "$lproj_dir")"
+            [ "$lproj_name" != "en.lproj" ] || continue
+            cp -R "$lproj_dir" "$APP_PATH/Contents/Resources/"
+          done
+
+          cat >"$APP_PATH/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key>
+              <string>en</string>
+              <key>CFBundleDisplayName</key>
+              <string>${APP_NAME}</string>
+              <key>CFBundleExecutable</key>
+              <string>Type4Me</string>
+              <key>CFBundleIconFile</key>
+              <string>AppIcon</string>
+              <key>CFBundleIdentifier</key>
+              <string>${APP_BUNDLE_ID}</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>CFBundleName</key>
+              <string>${APP_NAME}</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>${APP_VERSION}</string>
+              <key>CFBundleVersion</key>
+              <string>${GITHUB_RUN_NUMBER}</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>14.0</string>
+              <key>NSMicrophoneUsageDescription</key>
+              <string>${APP_NAME} needs microphone access to capture your voice for transcription.</string>
+              <key>NSSpeechRecognitionUsageDescription</key>
+              <string>${APP_NAME} needs speech recognition access to transcribe your voice into text.</string>
+              <key>NSAppleEventsUsageDescription</key>
+              <string>${APP_NAME} needs permission to control other applications to perform automation actions.</string>
+              <key>LSUIElement</key>
+              <true/>
+              <key>NSHighResolutionCapable</key>
+              <true/>
+              <key>NSAppTransportSecurity</key>
+              <dict>
+                  <key>NSAllowsArbitraryLoads</key>
+                  <true/>
+              </dict>
+              <key>NSPrincipalClass</key>
+              <string>NSApplication</string>
+              <key>CFBundleURLTypes</key>
+              <array>
+                  <dict>
+                      <key>CFBundleURLName</key>
+                      <string>${APP_BUNDLE_ID}</string>
+                      <key>CFBundleURLSchemes</key>
+                      <array>
+                          <string>${URL_SCHEME}</string>
+                      </array>
+                  </dict>
+              </array>
+          </dict>
+          </plist>
+          EOF
+
+          mkdir -p "$APP_PATH/Contents/Resources/zh-Hans.lproj"
+          cat >"$APP_PATH/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<EOF
+          "NSMicrophoneUsageDescription" = "${APP_NAME} 需要访问麦克风以录制语音并将其转换为文本。";
+          "NSSpeechRecognitionUsageDescription" = "${APP_NAME} 需要语音识别权限以将你的语音转写为文字。";
+          "NSAppleEventsUsageDescription" = "${APP_NAME} 需要控制其他应用程序以执行系统自动化操作。";
+          EOF
+
+          xattr -cr "$APP_PATH" 2>/dev/null || true
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+
+          mkdir -p "$STAGE"
+          ditto "$APP_PATH" "$STAGE/$APP_BUNDLE"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG_PATH"
+
+          (cd "$OUT_DIR" && shasum -a 256 "$DMG_FILENAME" > "$SHA_PATH")
+          cat "$SHA_PATH"
+
+          echo "dmg_path=${DMG_PATH}" >> "$GITHUB_OUTPUT"
+          echo "dmg_filename=${DMG_FILENAME}" >> "$GITHUB_OUTPUT"
+          echo "sha_path=${SHA_PATH}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ needs.sync.outputs.upstream_tag }}
+          UPSTREAM_URL: ${{ needs.sync.outputs.upstream_url }}
+          MERGED_SHA: ${{ needs.sync.outputs.merged_sha }}
+          DMG_PATH: ${{ steps.package.outputs.dmg_path }}
+          DMG_FILENAME: ${{ steps.package.outputs.dmg_filename }}
+          SHA_PATH: ${{ steps.package.outputs.sha_path }}
+        run: |
+          set -euo pipefail
+          SHA256="$(awk '{print $1}' "$SHA_PATH")"
+
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          基于上游 [${UPSTREAM_REPO} ${UPSTREAM_TAG}](${UPSTREAM_URL}) 自动同步构建的纯云端版本，内置 **说点啥联动（BiBi Remote）** 语音识别供应商（支持自有流式协议与 OpenAI 兼容协议）。
+
+          ### 安装说明（未公证自签名包）
+          首次拖入「应用程序」后如提示“无法打开”或“已损坏”，请在终端执行：
+          \`\`\`bash
+          xattr -dr com.apple.quarantine "/Applications/${APP_NAME}.app"
+          \`\`\`
+
+          ### 校验信息
+          - 文件：\`${DMG_FILENAME}\`
+          - SHA256：\`${SHA256}\`
+          EOF
+
+          gh release create "$RELEASE_TAG" \
+            "$DMG_PATH" \
+            "$SHA_PATH" \
+            --target "$MERGED_SHA" \
+            --title "${APP_NAME} ${RELEASE_TAG}" \
+            --notes-file "$NOTES_FILE"

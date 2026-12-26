@@ -361,6 +361,10 @@ actor RecognitionSession {
         let providerName = provider.displayName
         let isBatch = config.map { ASRProviderRegistry.recognitionMode(of: $0) == .batch } ?? false
 
+        if provider == .bibi {
+            let proto = isBatch ? L("OpenAI 非流式", "OpenAI Batch") : L("自有流式", "BiBi Stream")
+            return "\(providerName) · \(proto)"
+        }
         if provider == .sherpa {
             return "\(providerName) · \(ModelManager.selectedStreamingModel.displayName)"
         }
@@ -466,6 +470,11 @@ actor RecognitionSession {
     private func currentASREndpoint() -> String {
         let provider = KeychainService.selectedASRProvider
         switch provider {
+        case .bibi:
+            guard let config = KeychainService.loadASRConfig(for: .bibi) as? BiBiASRConfig else {
+                return ""
+            }
+            return config.healthURL?.absoluteString ?? ""
         case .volcano:
             return "https://openspeech.bytedance.com"
         case .stepfun:
@@ -1559,6 +1568,23 @@ actor RecognitionSession {
             boostingTableID: ASRBiasSettingsStorage.boostingTableID(for: provider),
             bypassProxy: ProxyBypassMode.current.bypassASR
         )
+        if provider == .bibi {
+            let isFastMode: Bool = {
+                if case .input = recordingPurpose { return currentMode.id == ProcessingMode.directId }
+                return false
+            }()
+            let bibiTarget = TargetApplicationContext(
+                processIdentifier: targetApplication?.processIdentifier,
+                bundleIdentifier: targetApplication?.bundleIdentifier,
+                displayName: targetApplication?.localizedName
+            )
+            currentRequestOptions.bibiStartOptions = await BiBiSessionBridge.makeStartOptions(
+                isFastMode: isFastMode,
+                target: bibiTarget,
+                settingsLoader: intelliSenseSettingsLoader
+            )
+            guard sessionGeneration == myGeneration else { return }
+        }
 
         #if DEBUG
         if let mockClient = injectedASRClient {
@@ -3057,6 +3083,9 @@ actor RecognitionSession {
                 targetBundleId: recordTarget.bundleId,
                 targetAppName: recordTarget.appName
             ))
+            if !isManualInput && activeProvider == .bibi && !wasCancelled {
+                BiBiSessionBridge.shared.bindLatestSession(to: recordId)
+            }
             if injectionResult.outcome == .inserted,
                let context = injectionResult.observationContext {
                 let actualBundleID = context.bundleIdentifier

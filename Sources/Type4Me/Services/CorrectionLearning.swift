@@ -1211,6 +1211,13 @@ final class PostInjectionLearningCoordinator: NSObject {
         )
         let recordID = observation.context.sourceRecordID
         let observedAt = observation.lastReliableObservedAt
+        BiBiSessionBridge.shared.reportEffectiveEditIfNeeded(
+            recordID: recordID,
+            originalText: observation.visibleInjectedText,
+            editedText: settlement.text,
+            status: settlement.status,
+            bundleIdentifier: observation.context.bundleIdentifier
+        )
 
         Task {
             let updated = await historyStore.updateUserEditObservation(

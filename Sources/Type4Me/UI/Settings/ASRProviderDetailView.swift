@@ -240,6 +240,17 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
 
     private var currentProviderNote: String? {
         switch provider {
+        case .bibi:
+            if draftRecognitionMode == .streaming {
+                return L(
+                    "连接手机端说点啥联动服务，通过自有 WebSocket 流式协议边说边出字并支持全量替换预览；关闭上方开关可切换为 OpenAI 兼容非流式接口。",
+                    "Connects to BiBi-Keyboard on your phone via its WebSocket streaming protocol with live full-replacement preview. Turn off the switch above to use the OpenAI-compatible batch endpoint."
+                )
+            }
+            return L(
+                "当前已关闭自有流式协议，录音结束后将整段音频提交至手机端 OpenAI 兼容接口（/v1/audio/transcriptions）。",
+                "Proprietary streaming is off. Complete audio will be uploaded to the phone's OpenAI-compatible endpoint (/v1/audio/transcriptions) when recording stops."
+            )
         case .volcano:
             return L(
                 "新版控制台使用 API Key；旧版控制台继续使用 App ID + Access Token。选择 API Key 时优先走新版鉴权。",
@@ -570,25 +581,52 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
 
     // MARK: - Recognition Mode
 
+    @ViewBuilder
     private var recognitionModeRow: some View {
-        settingsOptionRow(
-            L("识别方式", "Recognition"),
-            subtitle: draftRecognitionMode.summary,
-            controlWidth: SettingsControlWidth.inlineSegmented
-        ) {
-            settingsInlineSegmentedPicker(
-                selection: Binding(
-                    get: { draftRecognitionMode.rawValue },
-                    set: { rawValue in
-                        guard rawValue != draftRecognitionMode.rawValue else { return }
+        if provider == .bibi {
+            settingsOptionRow(
+                L("自有流式协议", "BiBi Streaming Protocol"),
+                subtitle: draftRecognitionMode == .streaming
+                    ? L("默认开启：使用说点啥 WebSocket 实时流式协议（/v1/bibi/ws）", "Enabled by default: uses BiBi WebSocket streaming (/v1/bibi/ws)")
+                    : L("已关闭：使用 OpenAI 非流式接口（/v1/audio/transcriptions）", "Disabled: uses OpenAI-compatible batch endpoint (/v1/audio/transcriptions)"),
+                controlWidth: SettingsControlWidth.toggle
+            ) {
+                Toggle("", isOn: Binding(
+                    get: { draftRecognitionMode == .streaming },
+                    set: { enabled in
+                        let target: ASRRecognitionMode = enabled ? .streaming : .batch
+                        guard target != draftRecognitionMode else { return }
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                            asrCredentialValues[ASRRecognitionMode.credentialKey] = rawValue
+                            asrCredentialValues[ASRRecognitionMode.credentialKey] = target.rawValue
                             asrTestStatus = .idle
                         }
                     }
-                ),
-                options: ASRRecognitionMode.allCases.map { ($0.rawValue, $0.displayName) }
-            )
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(TF.settingsInk)
+            }
+        } else {
+            settingsOptionRow(
+                L("识别方式", "Recognition"),
+                subtitle: draftRecognitionMode.summary,
+                controlWidth: SettingsControlWidth.inlineSegmented
+            ) {
+                settingsInlineSegmentedPicker(
+                    selection: Binding(
+                        get: { draftRecognitionMode.rawValue },
+                        set: { rawValue in
+                            guard rawValue != draftRecognitionMode.rawValue else { return }
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                asrCredentialValues[ASRRecognitionMode.credentialKey] = rawValue
+                                asrTestStatus = .idle
+                            }
+                        }
+                    ),
+                    options: ASRRecognitionMode.allCases.map { ($0.rawValue, $0.displayName) }
+                )
+            }
         }
     }
 
