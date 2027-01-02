@@ -18,6 +18,43 @@ final class TextInjectionEngine: @unchecked Sendable {
         event.getIntegerValueField(.eventSourceUserData) == syntheticInputEventMarker
     }
 
+    typealias KeySender = @Sendable (_ down: CGEvent, _ up: CGEvent) -> Bool
+
+    static let sendToSystem: KeySender = { down, up in
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
+    }
+
+    /// Simulates a key press. Every key that this process posts itself goes through
+    /// here. Voice commands that close, minimize or scroll a window are not among
+    /// them: they ask System Events to press the keys.
+    @discardableResult
+    static func pressKey(
+        _ keyCode: CGKeyCode, flags: CGEventFlags = [], send: KeySender = sendToSystem
+    ) -> Bool {
+        guard let key = keyPair(keyCode, flags: flags) else { return false }
+        return send(key.down, key.up)
+    }
+
+    /// The two events of a simulated key press.
+    ///
+    /// The system takes the flags of the last key event as the modifiers that are
+    /// held down. No event releases Command after a simulated Cmd+V, so the key-up
+    /// must not carry it: Command would count as held, and later clicks and keys
+    /// of other programs would become Command-clicks and shortcuts. For the same
+    /// reason a key without modifiers says so instead of inheriting what is held.
+    private static func keyPair(_ keyCode: CGKeyCode, flags: CGEventFlags) -> (down: CGEvent, up: CGEvent)? {
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false)
+        else { return nil }
+        down.flags = flags
+        up.flags = []
+        markAsSyntheticInput(down)
+        markAsSyntheticInput(up)
+        return (down, up)
+    }
+
     enum ClipboardRetention: Sendable, Equatable {
         /// Keep the dictated result in the system clipboard after the paste attempt.
         case retainResult
@@ -102,22 +139,19 @@ final class TextInjectionEngine: @unchecked Sendable {
     /// clipboard that existed before injection.
     var clipboardRetention: ClipboardRetention = .restoreOriginal
     private var pendingClipboardRestore: PendingClipboardRestore?
+    private var lastCancelledCopy: (recording: UInt64, changeCount: Int)?
     private let pasteboard: NSPasteboard
     private let frontmostApplication: () -> NSRunningApplication?
     private let insertIntoOwnView: (String) -> Bool
     private let returnFocusCheck: (pid_t) -> (() -> Bool)?
-    private let postKeyPair: (CGEvent, CGEvent) -> Bool
+    private let postKeyPair: KeySender
 
     init(
         pasteboard: NSPasteboard = .general,
         frontmostApplication: @escaping () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication },
         insertIntoOwnView: @escaping (String) -> Bool = TextInjectionEngine.insertIntoOwnFocusedTextView,
         returnFocusCheck: @escaping (pid_t) -> (() -> Bool)? = LastResultPasteTarget.returnFocusCheck,
-        postKeyPair: @escaping (CGEvent, CGEvent) -> Bool = { down, up in
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
-            return true
-        }
+        postKeyPair: @escaping KeySender = TextInjectionEngine.sendToSystem
     ) {
         self.pasteboard = pasteboard
         self.frontmostApplication = frontmostApplication
@@ -170,14 +204,26 @@ final class TextInjectionEngine: @unchecked Sendable {
         pending.snapshot.restore(to: pasteboard, expectedChangeCount: pending.changeCount)
     }
 
-    /// Copy text to the system clipboard (used at session end).
+    var clipboardChangeCount: Int { pasteboard.changeCount }
+
+    /// Copies text of a cancelled recording, unless something was copied after
+    /// `changeCount`, taken when it was cancelled. Text that this method has copied
+    /// since only counts if it belongs to a later recording.
+    @discardableResult
+    func copyCancelled(_ text: String, recording: UInt64, ifUnchangedSince changeCount: Int) -> Bool {
+        let current = pasteboard.changeCount
+        let replacesOwn = lastCancelledCopy.map { $0.changeCount == current && $0.recording <= recording } ?? false
+        guard current == changeCount || replacesOwn else { return false }
+        copyToClipboard(text)
+        lastCancelledCopy = (recording, pasteboard.changeCount)
+        return true
+    }
+
+    /// Copy text to the system clipboard (used at session end). Without any text the
+    /// clipboard keeps what it has.
     func copyToClipboard(_ text: String, transient: Bool = false) {
-        let pb = pasteboard
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-        if transient {
-            pb.setData(Data(), forType: PasteboardHistoryPolicy.transientType)
-        }
+        guard !text.isEmpty else { return }
+        LocalClipboard.write(text, transient: transient, to: pasteboard)
     }
 
     private func injectViaClipboard(
@@ -266,16 +312,7 @@ final class TextInjectionEngine: @unchecked Sendable {
 
 
     private func simulateKey(_ keyCode: CGKeyCode, flags: CGEventFlags) -> Bool {
-        guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false)
-        else { return false }
-
-        keyDown.flags = flags
-        keyUp.flags = flags
-        Self.markAsSyntheticInput(keyDown)
-        Self.markAsSyntheticInput(keyUp)
-
-        return postKeyPair(keyDown, keyUp)
+        Self.pressKey(keyCode, flags: flags, send: postKeyPair)
     }
 
     private func enableEnhancedAX(for app: NSRunningApplication) {

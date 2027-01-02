@@ -591,13 +591,16 @@ struct FloatingBarView<S: FloatingBarState>: View {
         case .done:
             let textW = measure(presentedFeedbackMessage)
             var actionW: CGFloat = 0
+            // The filled symbols are wider than the plain checkmark.
+            let iconWidth = feedbackIcon == nil ? iconWidth : 24.0
             if presentedActivityKind == .revise && presentedShowsReviseUndo {
                 actionW = measure(L("撤销", "Undo")) + 22.0
             }
             return basePadding + iconWidth + textW + (actionW > 0 ? (actionW + 6.0) : 0)
         case .error:
+            // Its symbol is 14 pt wide; with less room the text loses its end.
             let textW = measure(presentedFeedbackMessage)
-            return basePadding + iconWidth + textW
+            return basePadding + 20.0 + textW
         }
     }
 
