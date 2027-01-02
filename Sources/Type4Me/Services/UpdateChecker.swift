@@ -25,6 +25,28 @@ struct UpdateInfo: Codable, Equatable, Identifiable {
         case localDmgSHA256 = "local_dmg_sha256"
     }
 
+    init(
+        version: String,
+        date: String,
+        notes: String,
+        cloudDmgURL: String? = nil,
+        cloudDmgSize: Int64? = nil,
+        cloudDmgSHA256: String? = nil,
+        localDmgURL: String? = nil,
+        localDmgSize: Int64? = nil,
+        localDmgSHA256: String? = nil
+    ) {
+        self.version = version
+        self.date = date
+        self.notes = notes
+        self.cloudDmgURL = cloudDmgURL
+        self.cloudDmgSize = cloudDmgSize
+        self.cloudDmgSHA256 = cloudDmgSHA256
+        self.localDmgURL = localDmgURL
+        self.localDmgSize = localDmgSize
+        self.localDmgSHA256 = localDmgSHA256
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decode(String.self, forKey: .version)
@@ -83,13 +105,40 @@ struct UpdateInfo: Codable, Equatable, Identifiable {
     }
 
     private static func releaseAssetURL(version: String, suffix: String) -> URL {
-        URL(string: "https://github.com/joewongjc/type4me/releases/download/v\(version)/Type4Me-v\(version)-\(suffix).dmg")!
+        URL(string: "https://github.com/BryceWG/type4me-bibi/releases/download/v\(version)-bibi/Type4Me-BiBi-v\(version)-bibi-\(suffix).dmg")!
     }
 }
 
 struct UpdateManifest: Codable {
     let latest: String
     let releases: [UpdateInfo]
+}
+
+private struct GitHubRelease: Decodable {
+    struct Asset: Decodable {
+        let name: String
+        let size: Int64
+        let browserDownloadURL: String
+
+        enum CodingKeys: String, CodingKey {
+            case name, size
+            case browserDownloadURL = "browser_download_url"
+        }
+    }
+
+    let tagName: String
+    let draft: Bool
+    let prerelease: Bool
+    let publishedAt: String?
+    let body: String?
+    let assets: [Asset]
+
+    enum CodingKeys: String, CodingKey {
+        case tagName = "tag_name"
+        case draft, prerelease
+        case publishedAt = "published_at"
+        case body, assets
+    }
 }
 
 // MARK: - Update Checker
@@ -102,14 +151,14 @@ final class UpdateChecker {
     private let url: URL
     private let defaults: UserDefaults
     private let currentVersion: String
-    private let availableUpdatesKey = "tf_availableUpdates"
-    private let checkIntervalKey = "tf_lastUpdateCheck"
-    private let seenVersionKey = "tf_lastSeenVersion"
+    private let availableUpdatesKey = "tf_bibi_availableUpdates"
+    private let checkIntervalKey = "tf_bibi_lastUpdateCheck"
+    private let seenVersionKey = "tf_bibi_lastSeenVersion"
     private let checkInterval: TimeInterval = 24 * 60 * 60 // 24 hours
     private var timer: Timer?
 
     init(
-        url: URL = URL(string: "https://raw.githubusercontent.com/joewongjc/type4me/main/updates.json")!,
+        url: URL = URL(string: "https://api.github.com/repos/BryceWG/type4me-bibi/releases?per_page=10")!,
         defaults: UserDefaults = .standard,
         currentVersion: String = AppUpdater.currentVersion
     ) {
@@ -168,20 +217,90 @@ final class UpdateChecker {
         defer { appState.isCheckingUpdate = false }
 
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            let manifest = try JSONDecoder().decode(UpdateManifest.self, from: data)
+            var request = URLRequest(url: url)
+            if url.host == "api.github.com" {
+                request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+                request.setValue("Type4Me-BiBi/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+            }
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                throw URLError(.badServerResponse)
+            }
+            let releases = try Self.decodeReleases(from: data)
             defaults.set(Date().timeIntervalSince1970, forKey: checkIntervalKey)
 
-            show(manifest.releases, appState: appState)
+            show(releases, appState: appState)
             // Keep the latest one even when it is this version: if the update is
             // undone, the previous version still knows about it.
-            let latest = manifest.releases.max { compareVersions($1.version, isGreaterThan: $0.version) }
+            let latest = releases.max { compareVersions($1.version, isGreaterThan: $0.version) }
             let found = appState.availableUpdates.isEmpty ? [latest].compactMap { $0 } : appState.availableUpdates
             defaults.set(try JSONEncoder().encode(found), forKey: availableUpdatesKey)
             appState.lastUpdateCheck = Date()
         } catch {
             NSLog("[UpdateChecker] fetch failed: \(error)")
         }
+    }
+
+    /// Decodes either the upstream `updates.json` manifest format or a GitHub Releases API array
+    /// from the BiBi fork (`vX.Y.Z-bibi` / `vX.Y.Z-bibi.N`).
+    nonisolated static func decodeReleases(from data: Data) throws -> [UpdateInfo] {
+        let decoder = JSONDecoder()
+        if let manifest = try? decoder.decode(UpdateManifest.self, from: data) {
+            return manifest.releases
+        }
+        let githubReleases = try decoder.decode([GitHubRelease].self, from: data)
+        return githubReleases.compactMap { release -> UpdateInfo? in
+            guard !release.draft, !release.prerelease,
+                  let version = parseBiBiVersion(fromTag: release.tagName)
+            else { return nil }
+            let dmgAsset = preferredDmgAsset(in: release.assets)
+            let date = release.publishedAt.map { String($0.prefix(10)) } ?? ""
+            return UpdateInfo(
+                version: version,
+                date: date,
+                notes: release.body ?? "",
+                cloudDmgURL: dmgAsset?.browserDownloadURL,
+                cloudDmgSize: dmgAsset?.size
+            )
+        }
+    }
+
+    nonisolated static func parseBiBiVersion(fromTag tag: String) -> String? {
+        let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withoutPrefix = trimmed.hasPrefix("v") || trimmed.hasPrefix("V")
+            ? String(trimmed.dropFirst())
+            : trimmed
+        guard let marker = withoutPrefix.range(of: "-bibi") else { return nil }
+        let base = String(withoutPrefix[..<marker.lowerBound])
+        let suffix = String(withoutPrefix[marker.upperBound...])
+        guard base.range(of: #"^[0-9]+(\.[0-9]+)+$"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        if suffix.isEmpty {
+            return base
+        }
+        if suffix.hasPrefix(".") {
+            let build = String(suffix.dropFirst())
+            if build.range(of: #"^[0-9]+$"#, options: .regularExpression) != nil {
+                return "\(base).\(build)"
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func preferredDmgAsset(in assets: [GitHubRelease.Asset]) -> GitHubRelease.Asset? {
+        let dmgs = assets.filter { $0.name.lowercased().hasSuffix(".dmg") }
+        #if arch(arm64)
+        let preferredSuffixes = ["-arm64.dmg", "-universal.dmg"]
+        #else
+        let preferredSuffixes = ["-x86_64.dmg", "-universal.dmg"]
+        #endif
+        for suffix in preferredSuffixes {
+            if let match = dmgs.first(where: { $0.name.lowercased().hasSuffix(suffix) }) {
+                return match
+            }
+        }
+        return dmgs.first
     }
 
     /// The cooldown can skip the check at launch, so what the last one found has

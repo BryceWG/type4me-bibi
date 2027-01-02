@@ -52,7 +52,7 @@ jobs:
 
     steps:
       - name: Checkout fork repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ env.FORK_BRANCH }}
           fetch-depth: 0
@@ -131,20 +131,22 @@ jobs:
           EOF
               )
 
-              EXISTING_ISSUE="$(gh issue list \
-                --repo "${GITHUB_REPOSITORY}" \
-                --state open \
-                --search "${ISSUE_TITLE} in:title" \
-                --json number \
-                --jq '.[0].number // empty')"
+              if [ "$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.has_issues' 2>/dev/null || echo false)" = "true" ]; then
+                EXISTING_ISSUE="$(gh issue list \
+                  --repo "${GITHUB_REPOSITORY}" \
+                  --state open \
+                  --search "${ISSUE_TITLE} in:title" \
+                  --json number \
+                  --jq '.[0].number // empty' || true)"
 
-              if [ -n "$EXISTING_ISSUE" ]; then
-                gh issue comment "$EXISTING_ISSUE" --repo "${GITHUB_REPOSITORY}" --body "$ISSUE_BODY"
-              else
-                gh issue create --repo "${GITHUB_REPOSITORY}" --title "$ISSUE_TITLE" --body "$ISSUE_BODY"
+                if [ -n "$EXISTING_ISSUE" ]; then
+                  gh issue comment "$EXISTING_ISSUE" --repo "${GITHUB_REPOSITORY}" --body "$ISSUE_BODY" || true
+                else
+                  gh issue create --repo "${GITHUB_REPOSITORY}" --title "$ISSUE_TITLE" --body "$ISSUE_BODY" || true
+                fi
               fi
 
-              echo "::error::Merge conflict with upstream ${UPSTREAM_TAG}. Opened/updated issue for manual resolution."
+              echo "::error::Merge conflict with upstream ${UPSTREAM_TAG}. Resolve manually on ${FORK_BRANCH} and rerun."
               exit 1
             fi
 
@@ -155,10 +157,11 @@ jobs:
             # 手动 force_build：不合并上游，基于当前 main 发布一个新版本
             if [ -n "$CUSTOM_TAG" ]; then
               RELEASE_TAG="$CUSTOM_TAG"
+              APP_VERSION="${UPSTREAM_TAG#v}"
             else
               RELEASE_TAG="${UPSTREAM_TAG}-bibi.${GITHUB_RUN_NUMBER}"
+              APP_VERSION="${UPSTREAM_TAG#v}.${GITHUB_RUN_NUMBER}"
             fi
-            APP_VERSION="${UPSTREAM_TAG#v}"
           fi
 
           MERGED_SHA="$(git rev-parse HEAD)"
@@ -178,7 +181,7 @@ jobs:
 
     steps:
       - name: Checkout merged branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ needs.sync.outputs.merged_sha }}
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -208,8 +211,8 @@ jobs:
             mv "Sources/CppJiebaBridge/marker" "Sources/CppJiebaBridge/marker.hidden"
           fi
 
-      - name: Run BiBi ASR unit tests
-        run: swift test --filter BiBiASRTests
+      - name: Run BiBi ASR and update unit tests
+        run: swift test --filter "BiBiASRTests|UpdateInfoTests|AppUpdaterTests"
 
       - name: Build release binary and package DMG
         id: package

@@ -14,14 +14,14 @@ struct UpdatePolicy: Sendable {
     var requiresNotarization = true
     /// Downloads must start with this. The signature decides; this only keeps a
     /// wrong or edited `updates.json` from sending the app elsewhere.
-    var downloadPrefix = "https://github.com/joewongjc/type4me/releases/download/"
+    var downloadPrefix = "https://github.com/BryceWG/type4me-bibi/releases/download/"
     /// Where to install when the app runs from a disk image or a translocated path.
     let fallbackInstallPath: String
 
     static let official = UpdatePolicy(
         bundleID: AppDataLocation.productionBundleID,
         teamID: "T98LK79X2K",
-        fallbackInstallPath: "/Applications/Type4Me.app"
+        fallbackInstallPath: "/Applications/Type4Me BiBi.app"
     )
 
     /// Signed by this team's Developer ID Application certificate.
